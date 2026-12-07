@@ -151,6 +151,10 @@ header { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
 .btn.done .i-copy { display: none; }
 .btn.done .i-check { display: block; animation: pop .3s ease-out; }
 .btn.small { height: 38px; padding: 0 12px; font-size: .9rem; }
+.pq { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 10px 2px 0; color: var(--muted); font-size: .82rem; }
+.pq svg.i { width: 16px; height: 16px; }
+.pq.on { color: var(--ok); }
+.link { padding: 0; border: 0; background: none; color: var(--accent); cursor: pointer; font-size: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
 .summary { margin: 12px 2px 0; color: var(--muted); font-size: .8rem; font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 
 /* Advanced */
@@ -289,6 +293,11 @@ footer a { color: inherit; }
           <span id="copyText"></span>
         </button>
       </div>
+      <p class="pq" id="pqLine" hidden>
+        <svg class="i" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+        <span id="pqText"></span>
+        <button class="link" id="pqSwitch" type="button"></button>
+      </p>
       <p class="summary" id="summary"></p>
     </div>
   </main>
@@ -564,16 +573,110 @@ const JP = (() => {
     return pbkdf2Js(pass, salt, iter);
   }
 
+  // ---- SHA3-512 (Keccak, FIPS 202): the hash family used inside NIST's post-quantum standards ----
+  // Round constants and rotations are generated (no hand-typed tables). Each 64-bit lane is two 32-bit halves.
+  const KRC = new Int32Array(48), KROT = new Uint8Array(25), KPI = new Uint8Array(25);
+  {
+    let r = 1;
+    for (let i = 0; i < 24; i++) for (let j = 0; j < 7; j++) {
+      if (r & 1) { const b = (1 << j) - 1; if (b < 32) KRC[2 * i] |= 1 << b; else KRC[2 * i + 1] |= 1 << (b - 32); }
+      r = r & 0x80 ? (r << 1) ^ 0x171 : r << 1;
+    }
+    for (let t = 0, x = 1, y = 0; t < 24; t++) { KROT[x + 5 * y] = ((t + 1) * (t + 2) / 2) % 64; [x, y] = [y, (2 * x + 3 * y) % 5]; }
+    for (let x = 0; x < 5; x++) for (let y = 0; y < 5; y++) KPI[x + 5 * y] = y + 5 * ((2 * x + 3 * y) % 5);
+  }
+  const KC = new Int32Array(10), KB = new Int32Array(50);
+  function keccakF(s) {
+    const C = KC, B = KB;
+    for (let r = 0; r < 48; r += 2) {
+      for (let x = 0; x < 10; x++) C[x] = s[x] ^ s[x + 10] ^ s[x + 20] ^ s[x + 30] ^ s[x + 40];
+      for (let x = 0; x < 10; x += 2) { // theta
+        const n = x === 8 ? 0 : x + 2, p = x === 0 ? 8 : x - 2;
+        const lo = C[p] ^ (C[n] << 1 | C[n + 1] >>> 31), hi = C[p + 1] ^ (C[n + 1] << 1 | C[n] >>> 31);
+        s[x] ^= lo; s[x + 1] ^= hi; s[x + 10] ^= lo; s[x + 11] ^= hi; s[x + 20] ^= lo; s[x + 21] ^= hi;
+        s[x + 30] ^= lo; s[x + 31] ^= hi; s[x + 40] ^= lo; s[x + 41] ^= hi;
+      }
+      for (let i = 0; i < 25; i++) { // rho + pi
+        const n = KROT[i], j = KPI[i] << 1, a = s[2 * i], b = s[2 * i + 1];
+        if (n === 0) { B[j] = a; B[j + 1] = b; }
+        else if (n < 32) { B[j] = a << n | b >>> (32 - n); B[j + 1] = b << n | a >>> (32 - n); }
+        else if (n === 32) { B[j] = b; B[j + 1] = a; }
+        else { const m = n - 32; B[j] = b << m | a >>> (32 - m); B[j + 1] = a << m | b >>> (32 - m); }
+      }
+      for (let y = 0; y < 50; y += 10) { // chi
+        const b0 = B[y], b1 = B[y + 1], b2 = B[y + 2], b3 = B[y + 3], b4 = B[y + 4], b5 = B[y + 5], b6 = B[y + 6], b7 = B[y + 7], b8 = B[y + 8], b9 = B[y + 9];
+        s[y] = b0 ^ (~b2 & b4); s[y + 1] = b1 ^ (~b3 & b5); s[y + 2] = b2 ^ (~b4 & b6); s[y + 3] = b3 ^ (~b5 & b7);
+        s[y + 4] = b4 ^ (~b6 & b8); s[y + 5] = b5 ^ (~b7 & b9); s[y + 6] = b6 ^ (~b8 & b0); s[y + 7] = b7 ^ (~b9 & b1);
+        s[y + 8] = b8 ^ (~b0 & b2); s[y + 9] = b9 ^ (~b1 & b3);
+      }
+      s[0] ^= KRC[r]; s[1] ^= KRC[r + 1]; // iota
+    }
+  }
+  const RATE = 72; // SHA3-512 block size in bytes
+  function absorb(st, bytes) { // bytes.length must be a multiple of RATE
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    for (let o = 0; o < bytes.length; o += RATE) {
+      for (let i = 0; i < RATE / 4; i++) st[i] ^= dv.getInt32(o + i * 4, true);
+      keccakF(st);
+    }
+    return st;
+  }
+  function sha3pad(msg) {
+    const n = Math.floor(msg.length / RATE + 1) * RATE, m = new Uint8Array(n);
+    m.set(msg); m[msg.length] ^= 0x06; m[n - 1] ^= 0x80;
+    return m;
+  }
+  function squeeze(st) {
+    const out = new Uint8Array(64), dv = new DataView(out.buffer);
+    for (let i = 0; i < 16; i++) dv.setInt32(i * 4, st[i], true);
+    return out;
+  }
+  const sha3_512 = msg => squeeze(absorb(new Int32Array(50), sha3pad(msg)));
+
+  // PBKDF2-HMAC-SHA3-512, 64-byte output. Async so the page stays responsive: it pauses every few
+  // thousand rounds and stops early when isCancelled() says the result is no longer needed.
+  async function pbkdf2Sha3(pass, salt, iter, isCancelled) {
+    const k = new Uint8Array(RATE);
+    k.set(pass.length > RATE ? sha3_512(pass) : pass);
+    const inner = absorb(new Int32Array(50), k.map(b => b ^ 0x36));
+    const outer = absorb(new Int32Array(50), k.map(b => b ^ 0x5c));
+    const first = squeeze(absorb(outer.slice(), sha3pad(squeeze(absorb(inner.slice(), sha3pad(concat(salt, Uint8Array.of(0, 0, 0, 1))))))));
+    // Every later HMAC input is one 64-byte value, so each HMAC is just two permutations on 32-bit words.
+    const U = new Int32Array(16), T = new Int32Array(16), st = new Int32Array(50), fdv = new DataView(first.buffer);
+    for (let i = 0; i < 16; i++) T[i] = U[i] = fdv.getInt32(i * 4, true);
+    const step = start => {
+      st.set(start);
+      for (let i = 0; i < 16; i++) st[i] ^= U[i];
+      st[16] ^= 0x06; st[17] ^= 0x80000000 | 0;
+      keccakF(st);
+      for (let i = 0; i < 16; i++) U[i] = st[i];
+    };
+    for (let c = 1; c < iter; c++) {
+      step(inner); step(outer);
+      for (let i = 0; i < 16; i++) T[i] ^= U[i];
+      if (c % 8192 === 0) {
+        await new Promise(r => setTimeout(r, 0));
+        if (isCancelled && isCancelled()) throw new Error('cancelled');
+      }
+    }
+    return squeeze(T);
+  }
+
   // ---- Settings ----
+  // JetPass 2: the default is the post-quantum PBKDF2-SHA3-512. JetPass 1 used SHA-256 (DEFAULTS_V1).
+  const PQ = 'PBKDF2-SHA3-512';
   const DEFAULTS = Object.freeze({
-    algo: 'SHA-256', iter: 100000,
+    algo: PQ, iter: 100000,
     trim: true, textCase: 'upper', strip: false,
     order: 'is', sep: '',
     charset: 'alnum', custom: '', length: 12,
     noAmbig: true, noYZ: true, mix: true,
     prefix: '', suffix: '',
   });
-  const ALGOS = ['SHA-256', 'SHA-512', 'SHA-1', 'HMAC-SHA-256', 'HMAC-SHA-512', 'PBKDF2-SHA-256'];
+  const DEFAULTS_V1 = Object.freeze({ ...DEFAULTS, algo: 'SHA-256' });
+  const ALGOS = [PQ, 'SHA-256', 'SHA-512', 'SHA-1', 'HMAC-SHA-256', 'HMAC-SHA-512', 'PBKDF2-SHA-256'];
+  // Post-quantum rating, shown in the README table too: yes / partly (smaller safety margin) / no
+  const QUANTUM = { [PQ]: 'yes', 'SHA-512': 'yes', 'HMAC-SHA-512': 'yes', 'SHA-256': 'partly', 'HMAC-SHA-256': 'partly', 'PBKDF2-SHA-256': 'partly', 'SHA-1': 'no' };
   const U = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', L = 'abcdefghijklmnopqrstuvwxyz', D = '0123456789';
   const CHARSETS = {
     alnum: U + L + D, upperdigits: U + D, lowerdigits: L + D, digits: D,
@@ -583,8 +686,8 @@ const JP = (() => {
   const LIMITS = { length: [4, 64], iter: [1000, 1000000] };
   const MAXLEN = { sep: 16, custom: 256, prefix: 32, suffix: 32 };
 
-  function sanitize(o) {
-    const s = { ...DEFAULTS };
+  function sanitize(o, base = DEFAULTS) {
+    const s = { ...base };
     if (!o || typeof o !== 'object') return s;
     for (const k of Object.keys(DEFAULTS)) {
       const v = o[k];
@@ -596,7 +699,8 @@ const JP = (() => {
     return s;
   }
   // HMAC and PBKDF2 use the secret as a key, so order/separator do not apply
-  const isKeyed = s => s.algo === 'PBKDF2-SHA-256' || s.algo.startsWith('HMAC-');
+  const isSlow = s => s.algo.startsWith('PBKDF2-');
+  const isKeyed = s => isSlow(s) || s.algo.startsWith('HMAC-');
 
   // ---- Input normalisation ----
   function normInput(str, s) {
@@ -627,9 +731,10 @@ const JP = (() => {
   }
 
   // ---- Derivation ----
-  async function digest(input, secret, s) {
+  async function digest(input, secret, s, isCancelled) {
     const msg = enc.encode(input), key = enc.encode(secret);
     if (s.algo.startsWith('HMAC-')) return hmac(s.algo.slice(5), key, msg);
+    if (s.algo === PQ) return pbkdf2Sha3(key, msg, s.iter, isCancelled);
     if (s.algo === 'PBKDF2-SHA-256') return pbkdf2(key, msg, s.iter);
     const text = !secret ? input : s.order === 'is' ? input + s.sep + secret : secret + s.sep + input;
     return HASHES[s.algo].fn(enc.encode(text));
@@ -670,15 +775,16 @@ const JP = (() => {
     return out;
   }
 
-  async function generate(rawInput, rawSecret, settings) {
+  async function generate(rawInput, rawSecret, settings, isCancelled) {
     const s = sanitize(settings);
     const input = normInput(rawInput, s);
     if (!input) return '';
     const secret = normSecret(rawSecret, s);
-    return s.prefix + render(await digest(input, secret, s), s) + s.suffix;
+    return s.prefix + render(await digest(input, secret, s, isCancelled), s) + s.suffix;
   }
 
-  // ---- Profile code: "JP1-" + base64url(JSON of non-default settings) ----
+  // ---- Profile code: "JP2-" + base64url(JSON of non-default settings) ----
+  // Old "JP1-" codes still work: they are read against the JetPass 1 defaults (SHA-256).
   const b64uEnc = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const b64uDec = str => Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
   function diff(settings) {
@@ -686,18 +792,18 @@ const JP = (() => {
     for (const k of Object.keys(DEFAULTS)) if (s[k] !== DEFAULTS[k]) d[k] = s[k];
     return d;
   }
-  const profileEncode = settings => 'JP1-' + b64uEnc(enc.encode(JSON.stringify(diff(settings))));
+  const profileEncode = settings => 'JP2-' + b64uEnc(enc.encode(JSON.stringify(diff(settings))));
   function profileDecode(code) {
-    const m = /^JP1-([A-Za-z0-9_-]+)$/.exec(String(code).trim());
+    const m = /^JP([12])-([A-Za-z0-9_-]+)$/.exec(String(code).trim());
     if (!m) throw new Error('profile');
-    const obj = JSON.parse(new TextDecoder().decode(b64uDec(m[1])));
+    const obj = JSON.parse(new TextDecoder().decode(b64uDec(m[2])));
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('profile');
-    return sanitize(obj);
+    return sanitize(obj, m[1] === '1' ? DEFAULTS_V1 : DEFAULTS);
   }
 
   return {
-    DEFAULTS, ALGOS, CHARSETS, sanitize, isKeyed, diff, charsetChars, normInput, normSecret,
-    generate, profileEncode, profileDecode, sha1, sha256, sha512, hmac, pbkdf2, pbkdf2Js,
+    PQ, DEFAULTS, DEFAULTS_V1, ALGOS, QUANTUM, CHARSETS, sanitize, isKeyed, isSlow, diff, charsetChars, normInput, normSecret,
+    generate, profileEncode, profileDecode, sha1, sha256, sha512, sha3_512, hmac, pbkdf2, pbkdf2Js, pbkdf2Sha3,
   };
 })();
 /* JP-CORE-END */
@@ -726,7 +832,7 @@ const I18N = {
     textCase: 'Veľkosť písmen vstupu', case_keep: 'Ponechať', case_upper: 'VEĽKÉ', case_lower: 'malé',
     grpAlgo: 'Algoritmus',
     algo: 'Hašovacia funkcia',
-    algo_default: 'predvolené', algo_legacy: 'zastarané', algo_slow: 'pomalé, najodolnejšie',
+    algo_pq: 'postkvantové, predvolené', algo_classic: 'predvolené v JetPass 1', algo_legacy: 'zastarané', algo_slow: 'pomalé',
     iter: 'Počet iterácií',
     order: 'Poradie', order_is: 'vstup + tajomstvo', order_si: 'tajomstvo + vstup',
     sep: 'Oddeľovač', sepPh: 'žiadny',
@@ -756,6 +862,9 @@ const I18N = {
     sumUpper: 'VEĽKÉ', sumLower: 'malé', sumTrim: 'orezané', sumStrip: 'bez medzier/pomlčiek',
     sumNoAmbig: 'bez 0/O 1/l/I', sumNoYZ: 'bez Y/Z', sumMix: 'zmiešané', sumOrderSI: 'tajomstvo+vstup',
     sumSep: 'oddeľovač', sumPrefix: 'predpona', sumSuffix: 'prípona', sumCustom: 'vlastné ({n})',
+    sumPQ: 'postkvantové',
+    pqOn: 'Postkvantová ochrana je zapnutá.', pqOld: 'Heslo z JetPass 1?',
+    pqOff: 'Klasický algoritmus z JetPass 1.', pqUse: 'Prepnúť na postkvantový (nové heslá)',
   },
   en: {
     tagline: 'The same password from the same input. Anytime, offline.',
@@ -778,7 +887,7 @@ const I18N = {
     textCase: 'Input letter case', case_keep: 'Keep', case_upper: 'UPPERCASE', case_lower: 'lowercase',
     grpAlgo: 'Algorithm',
     algo: 'Hash function',
-    algo_default: 'default', algo_legacy: 'legacy', algo_slow: 'slow, most resistant',
+    algo_pq: 'post-quantum, default', algo_classic: 'JetPass 1 default', algo_legacy: 'legacy', algo_slow: 'slow',
     iter: 'Iterations',
     order: 'Order', order_is: 'input + secret', order_si: 'secret + input',
     sep: 'Separator', sepPh: 'none',
@@ -808,6 +917,9 @@ const I18N = {
     sumUpper: 'UPPER', sumLower: 'lower', sumTrim: 'trimmed', sumStrip: 'no spaces/dashes',
     sumNoAmbig: 'no 0/O 1/l/I', sumNoYZ: 'no Y/Z', sumMix: 'mixed', sumOrderSI: 'secret+input',
     sumSep: 'separator', sumPrefix: 'prefix', sumSuffix: 'suffix', sumCustom: 'custom ({n})',
+    sumPQ: 'post-quantum',
+    pqOn: 'Post-quantum protection is on.', pqOld: 'Password from JetPass 1?',
+    pqOff: 'Classic JetPass 1 algorithm.', pqUse: 'Switch to post-quantum (new passwords)',
   },
   de: {
     tagline: 'Dasselbe Passwort aus derselben Eingabe. Jederzeit, offline.',
@@ -830,7 +942,7 @@ const I18N = {
     textCase: 'Groß-/Kleinschreibung', case_keep: 'Beibehalten', case_upper: 'GROSS', case_lower: 'klein',
     grpAlgo: 'Algorithmus',
     algo: 'Hashfunktion',
-    algo_default: 'Standard', algo_legacy: 'veraltet', algo_slow: 'langsam, am widerstandsfähigsten',
+    algo_pq: 'Post-Quanten, Standard', algo_classic: 'Standard in JetPass 1', algo_legacy: 'veraltet', algo_slow: 'langsam',
     iter: 'Iterationen',
     order: 'Reihenfolge', order_is: 'Eingabe + Geheimnis', order_si: 'Geheimnis + Eingabe',
     sep: 'Trennzeichen', sepPh: 'keines',
@@ -860,6 +972,9 @@ const I18N = {
     sumUpper: 'GROSS', sumLower: 'klein', sumTrim: 'getrimmt', sumStrip: 'ohne Leerz./Bindestriche',
     sumNoAmbig: 'ohne 0/O 1/l/I', sumNoYZ: 'ohne Y/Z', sumMix: 'gemischt', sumOrderSI: 'Geheimnis+Eingabe',
     sumSep: 'Trennzeichen', sumPrefix: 'Präfix', sumSuffix: 'Suffix', sumCustom: 'eigene ({n})',
+    sumPQ: 'Post-Quanten',
+    pqOn: 'Post-Quanten-Schutz ist aktiv.', pqOld: 'Passwort aus JetPass 1?',
+    pqOff: 'Klassischer Algorithmus aus JetPass 1.', pqUse: 'Zu Post-Quanten wechseln (neue Passwörter)',
   },
   es: {
     tagline: 'La misma contraseña a partir de la misma entrada. Siempre, sin conexión.',
@@ -882,7 +997,7 @@ const I18N = {
     textCase: 'Mayúsculas/minúsculas', case_keep: 'Mantener', case_upper: 'MAYÚSCULAS', case_lower: 'minúsculas',
     grpAlgo: 'Algoritmo',
     algo: 'Función hash',
-    algo_default: 'predeterminado', algo_legacy: 'obsoleto', algo_slow: 'lento, el más resistente',
+    algo_pq: 'poscuántico, predeterminado', algo_classic: 'predeterminado en JetPass 1', algo_legacy: 'obsoleto', algo_slow: 'lento',
     iter: 'Iteraciones',
     order: 'Orden', order_is: 'entrada + secreto', order_si: 'secreto + entrada',
     sep: 'Separador', sepPh: 'ninguno',
@@ -912,6 +1027,9 @@ const I18N = {
     sumUpper: 'MAYÚSC.', sumLower: 'minúsc.', sumTrim: 'recortado', sumStrip: 'sin espacios/guiones',
     sumNoAmbig: 'sin 0/O 1/l/I', sumNoYZ: 'sin Y/Z', sumMix: 'mixto', sumOrderSI: 'secreto+entrada',
     sumSep: 'separador', sumPrefix: 'prefijo', sumSuffix: 'sufijo', sumCustom: 'propios ({n})',
+    sumPQ: 'poscuántico',
+    pqOn: 'La protección poscuántica está activada.', pqOld: '¿Contraseña de JetPass 1?',
+    pqOff: 'Algoritmo clásico de JetPass 1.', pqUse: 'Cambiar a poscuántico (contraseñas nuevas)',
   },
 };
 
@@ -925,7 +1043,14 @@ const I18N = {
   };
 
   let lang = I18N[store.get('lang')] ? store.get('lang') : 'sk';
-  let settings = JP.sanitize(store.get('settings', {}));
+  // JetPass 2 changed the default algorithm to post-quantum. A browser that already used JetPass 1
+  // with the default settings keeps SHA-256, so the passwords it shows do not change.
+  let saved = store.get('settings', null);
+  if (store.get('ver', 1) < 2) {
+    if (saved === null && store.get('adv', null) !== null) { saved = { ...JP.DEFAULTS_V1 }; store.set('settings', saved); }
+    store.set('ver', 2);
+  }
+  let settings = JP.sanitize(saved || {});
   let theme = ['auto', 'light', 'dark'].includes(store.get('theme')) ? store.get('theme') : 'auto';
   let group = store.get('group', true) !== false;
   let current = '', outState = 'empty', seq = 0, timer = 0;
@@ -935,6 +1060,7 @@ const I18N = {
     input: $('#input'), secret: $('#secret'), output: $('#output'), copyBtn: $('#copyBtn'), copyText: $('#copyText'),
     summary: $('#summary'), notice: $('#secretNotice'), noticeText: $('#secretNoticeText'), logo: $('#logo'),
     adv: $('#adv'), advBtn: $('#advBtn'), advDot: $('#advDot'), lang: $('#lang'), themeBtn: $('#themeBtn'),
+    pqLine: $('#pqLine'), pqText: $('#pqText'), pqSwitch: $('#pqSwitch'),
     algo: $('#s-algo'), profileOut: $('#profileOut'), profileIn: $('#profileIn'), profileStatus: $('#profileStatus'),
   };
 
@@ -951,7 +1077,7 @@ const I18N = {
     $$('[data-i18n]').forEach(n => { n.textContent = t(n.dataset.i18n); });
     $$('[data-i18n-ph]').forEach(n => { n.placeholder = t(n.dataset.i18nPh); });
     $$('[data-i18n-title]').forEach(n => { n.title = t(n.dataset.i18nTitle); n.setAttribute('aria-label', n.title); });
-    const notes = { 'SHA-256': 'algo_default', 'SHA-1': 'algo_legacy', 'PBKDF2-SHA-256': 'algo_slow' };
+    const notes = { [JP.PQ]: 'algo_pq', 'SHA-256': 'algo_classic', 'SHA-1': 'algo_legacy', 'PBKDF2-SHA-256': 'algo_slow' };
     el.algo.replaceChildren(...JP.ALGOS.map(a => new Option(notes[a] ? `${a} (${t(notes[a])})` : a, a)));
     el.algo.value = settings.algo;
     updateEyes(); updateTheme(); refresh();
@@ -1020,7 +1146,7 @@ const I18N = {
     });
     groupChk.checked = group;
     const s = settings, hex = s.charset === 'hex', keyed = JP.isKeyed(s);
-    $('#iterRow').hidden = s.algo !== 'PBKDF2-SHA-256';
+    $('#iterRow').hidden = !JP.isSlow(s);
     $('#customRow').hidden = s.charset !== 'custom';
     $('#s-order').disabled = keyed;
     $('#s-sep').disabled = keyed;
@@ -1036,7 +1162,8 @@ const I18N = {
   const CS_SHORT = { alnum: 'A–Z a–z 0–9', upperdigits: 'A–Z 0–9', lowerdigits: 'a–z 0–9', digits: '0–9', symbols: 'A–Z a–z 0–9 !#$…', hex: 'hex' };
   function summary() {
     const s = settings, hasSecret = !!JP.normSecret(el.secret.value, s);
-    const p = [s.algo === 'PBKDF2-SHA-256' ? `${s.algo} ×${s.iter.toLocaleString(lang)}` : s.algo];
+    const p = [JP.isSlow(s) ? `${s.algo} ×${s.iter.toLocaleString(lang)}` : s.algo];
+    if (s.algo === JP.PQ) p.push(t('sumPQ'));
     p.push(hasSecret ? t('sumSecretYes') : t('sumSecretNo'));
     if (hasSecret && !JP.isKeyed(s)) {
       if (s.order === 'si') p.push(t('sumOrderSI'));
@@ -1064,9 +1191,25 @@ const I18N = {
     el.noticeText.textContent = has ? t('hintSecret') : t('warnNoSecret');
   }
 
+  // Basic mode: say when post-quantum is on, and offer a one-click way between it and JetPass 1
+  function updatePq() {
+    const pq = settings.algo === JP.PQ;
+    el.pqLine.hidden = !pq && settings.algo !== 'SHA-256';
+    el.pqLine.classList.toggle('on', pq);
+    el.pqText.textContent = pq ? t('pqOn') : t('pqOff');
+    el.pqSwitch.textContent = pq ? t('pqOld') : t('pqUse');
+  }
+  el.pqSwitch.addEventListener('click', () => {
+    settings = JP.sanitize({ ...settings, algo: settings.algo === JP.PQ ? 'SHA-256' : JP.PQ });
+    store.set('settings', settings);
+    el.profileStatus.textContent = '';
+    refresh();
+  });
+
   function refresh(except) {
     syncControls(except);
     updateNotice();
+    updatePq();
     el.summary.textContent = summary();
     el.profileOut.value = JP.profileEncode(settings);
     const custom = Object.keys(JP.diff(settings)).length > 0;
@@ -1079,14 +1222,14 @@ const I18N = {
   // ---- Generation ----
   function schedule() {
     clearTimeout(timer);
-    timer = setTimeout(run, settings.algo === 'PBKDF2-SHA-256' ? 250 : 0);
+    timer = setTimeout(run, JP.isSlow(settings) ? 250 : 0);
   }
   async function run() {
     const my = ++seq, before = current;
     if (!JP.normInput(el.input.value, settings)) { setOutput('', 'empty'); return; }
-    if (settings.algo === 'PBKDF2-SHA-256') setOutput('', 'busy');
+    if (JP.isSlow(settings)) setOutput('', 'busy');
     try {
-      const pw = await JP.generate(el.input.value, el.secret.value, settings);
+      const pw = await JP.generate(el.input.value, el.secret.value, settings, () => my !== seq);
       if (my !== seq) return;
       setOutput(pw, pw ? 'ok' : 'empty', pw !== before);
     } catch (e) {
